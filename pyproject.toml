@@ -4,18 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "subwire"
-version = "1.0.0"
+version = "1.0.1"
 description = "A configurable HTTP/REST MCP server for homelab and external APIs."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 keywords = ["mcp", "model-context-protocol", "http", "rest", "homelab", "api-client"]
 dependencies = [
-    "mcp>=1.2.0",
-    "httpx>=0.27",
+    "mcp>=1.28,<2",
+    "httpx>=0.27,<1",
     "pyyaml>=6.0",
     "certifi>=2024.2.2",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
 
 [project.scripts]
 subwire = "subwire.server:main"
