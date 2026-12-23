@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.Corundex/subwire -->
+<!-- mcp-name: io.github.corundex/subwire -->
 # subwire
 
 A small, configurable **HTTP/REST MCP server** for talking to everything in your
