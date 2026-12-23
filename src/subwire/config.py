@@ -64,6 +64,8 @@ class Target:
     verify: bool | str | None = None  # None => inherit global default
     allowed_methods: list[str] | None = None  # None => all (subject to read_only)
     timeout: float | None = None
+    description: str = ""  # shown to the model in list_targets
+    cache_ttl: float | None = None  # seconds; None => inherit global default
 
     @staticmethod
     def from_dict(name: str, d: dict[str, Any]) -> "Target":
@@ -80,6 +82,8 @@ class Target:
             verify=d.get("verify"),
             allowed_methods=methods,
             timeout=d.get("timeout"),
+            description=str(d.get("description") or ""),
+            cache_ttl=None if d.get("cache_ttl") is None else float(d["cache_ttl"]),
         )
 
 
@@ -109,7 +113,11 @@ class Defaults:
     verify: bool | str = True
     allow_http: bool = True
     read_only: bool = False
-    max_response_bytes: int = 100_000
+    # About 10,000 tokens. Larger JSON is shortened with a note, see shape.py.
+    max_response_bytes: int = 40_000
+    tables: bool = True  # write lists of similar objects as columns + rows
+    cache_ttl: float = 0  # seconds to keep GET responses, 0 = off
+    metrics: bool = True  # GET /metrics in HTTP mode
     follow_redirects: bool = True
     # Streamable-HTTP transport DNS-rebinding protection. The MCP SDK rejects
     # requests whose Host header isn't in `allowed_hosts` (defaults to
@@ -128,7 +136,10 @@ class Defaults:
             verify=d.get("verify", True),
             allow_http=bool(d.get("allow_http", True)),
             read_only=bool(d.get("read_only", False)),
-            max_response_bytes=int(d.get("max_response_bytes", 100_000)),
+            max_response_bytes=int(d.get("max_response_bytes", 40_000)),
+            tables=bool(d.get("tables", True)),
+            cache_ttl=float(d.get("cache_ttl", 0)),
+            metrics=bool(d.get("metrics", True)),
             follow_redirects=bool(d.get("follow_redirects", True)),
             allowed_hosts=[str(h) for h in (d.get("allowed_hosts") or [])],
             disable_dns_rebinding_protection=bool(

@@ -8,27 +8,25 @@ serves Claude Desktop over stdio and a standalone/Docker HTTP deployment.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response
 
 from .client import HttpClient, RequestError
 from .config import Config, ConfigError, ensure_config_exists, load_config
+from .shape import dumps
 
+# The instructions and tool descriptions are sent to the model in every session,
+# so each sentence here has to be worth its tokens.
 _INSTRUCTIONS = """\
-subwire is a configurable HTTP/REST client for homelab and external APIs.
-
-Use `http_request` to call any endpoint. Either pass a fully-qualified `url`, or
-pass a `target` (a named profile) plus a relative path as `url`. Call
-`list_targets` first to see configured targets and the security policy.
-
-For JSON request bodies use `json_body`; for raw text use `body`. Methods other
-than GET may be restricted by the server's read-only mode or a target's method
-allowlist — the error message will say so.
+HTTP client for homelab and external APIs. Call `list_targets` first to see the
+named targets. For large JSON answers pass `select` to get only what you need.
+In a body, {"same","columns","rows"} is a compact table: "same" applies to all rows.
 """
 
 
@@ -36,36 +34,30 @@ def build_app(config: Config) -> tuple[FastMCP, HttpClient]:
     mcp = FastMCP("subwire", instructions=_INSTRUCTIONS)
     client = HttpClient(config)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=False)
     async def http_request(
         url: str,
         method: str = "GET",
-        headers: dict[str, str] | None = None,
+        target: str | None = None,
         params: dict[str, Any] | None = None,
+        select: str | None = None,
         json_body: Any | None = None,
         body: str | None = None,
-        target: str | None = None,
+        headers: dict[str, str] | None = None,
+        fresh: bool = False,
+        verbose: bool = False,
+        max_bytes: int | None = None,
         timeout: float | None = None,
         verify: bool | str | None = None,
-        max_bytes: int | None = None,
     ) -> str:
-        """Make an HTTP request to a homelab or external endpoint.
+        """Make an HTTP request.
 
-        Args:
-            url: Absolute URL, or a path relative to the chosen target's base_url.
-            method: HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS).
-            headers: Extra request headers (override target defaults).
-            params: Query-string parameters.
-            json_body: A JSON-serializable body; sets Content-Type to JSON.
-            body: A raw string body (use instead of json_body for non-JSON).
-            target: Name of a configured target profile to use.
-            timeout: Per-request timeout in seconds.
-            verify: TLS verification override: true, false, or a CA bundle path.
-                    Use false for a self-signed internal host.
-            max_bytes: Cap on returned body size in bytes.
-
-        Returns:
-            A JSON string: {request, status, ok, elapsed_ms, headers, body, truncated}.
+        url: path on the target, or an absolute URL without a target.
+        select: JMESPath, applied to the JSON answer, e.g. "items[].{name:name,cpu:usage.cpu}".
+        body: raw text; use json_body for JSON.
+        fresh: skip the cache.
+        verbose: also return request and response headers.
+        verify: TLS check: true, false or a CA file.
         """
         try:
             result = await client.request(
@@ -76,42 +68,56 @@ def build_app(config: Config) -> tuple[FastMCP, HttpClient]:
                 json_body=json_body,
                 body=body,
                 target=target,
+                select=select,
+                fresh=fresh,
+                verbose=verbose,
                 timeout=timeout,
                 verify=verify,
                 max_bytes=max_bytes,
             )
-            return json.dumps(result, indent=2, default=str)
+            return dumps(result)
         except RequestError as exc:
-            return json.dumps({"error": str(exc)}, indent=2)
+            return dumps({"error": str(exc)})
 
-    @mcp.tool()
-    async def list_targets() -> str:
-        """List configured target profiles and the active security policy.
-
-        Returns names, base URLs, allowed methods, TLS posture, and auth type for
-        each target (no secrets), plus the global security settings — so you know
-        what you can call and how.
-        """
-        targets = {}
-        for name, t in config.targets.items():
-            targets[name] = {
+    @mcp.tool(structured_output=False)
+    async def list_targets(name: str | None = None) -> str:
+        """List the configured targets. With a name: all settings of that target."""
+        if name is not None:
+            t = config.targets.get(name)
+            if t is None:
+                return dumps({"error": f"unknown target {name!r}", "targets": sorted(config.targets)})
+            return dumps({
                 "base_url": t.base_url,
-                "allowed_methods": t.allowed_methods or "all (subject to read_only)",
-                "verify": t.verify if t.verify is not None else "(inherit default)",
+                "description": t.description,
+                "allowed_methods": sorted(client.policy.permitted_methods(t.allowed_methods)),
+                "verify": config.defaults.verify if t.verify is None else t.verify,
                 "auth": t.auth.type,
-                "default_headers": sorted(t.headers.keys()),
-            }
-        policy = {
-            "read_only": config.defaults.read_only,
-            "allow_http": config.defaults.allow_http,
-            "verify_default": config.defaults.verify,
-            "allow_private": config.security.allow_private,
-            "allow_loopback": config.security.allow_loopback,
-            "allow_metadata": config.security.allow_metadata,
-            "allow_hosts": config.security.allow_hosts,
-            "deny_hosts": config.security.deny_hosts,
-        }
-        return json.dumps({"targets": targets, "policy": policy}, indent=2)
+                "headers": sorted(t.headers),
+                "cache_ttl": config.defaults.cache_ttl if t.cache_ttl is None else t.cache_ttl,
+            })
+        targets = {}
+        for key, t in config.targets.items():
+            line = t.description or t.base_url or ""
+            if t.allowed_methods:
+                line += f" [{', '.join(t.allowed_methods)} only]"
+            targets[key] = line
+        result: dict[str, Any] = {"targets": targets, "other_urls": "allowed"}
+        if config.defaults.read_only:
+            result["read_only"] = True
+        if config.security.deny_hosts:
+            result["denied_hosts"] = config.security.deny_hosts
+        result["since_start"] = client.metrics.summary()
+        return dumps(result)
+
+    @mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+    async def healthz(_: Request) -> Response:
+        return PlainTextResponse("ok\n")
+
+    if config.defaults.metrics:
+
+        @mcp.custom_route("/metrics", methods=["GET"], include_in_schema=False)
+        async def metrics(_: Request) -> Response:
+            return PlainTextResponse(client.metrics.render(), media_type="text/plain; version=0.0.4")
 
     return mcp, client
 

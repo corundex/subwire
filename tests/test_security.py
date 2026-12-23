@@ -32,7 +32,7 @@ def call(api, monkeypatch):
 
 
 def test_target_sends_its_token(api, call):
-    assert call("users", target="api")["ok"]
+    assert call("users", target="api")["status"] == 200
     assert api.seen[0][1] == "/v1/users"
     assert api.seen[0][2]["Authorization"] == f"Bearer {SECRET}"
 
@@ -48,7 +48,7 @@ def test_token_is_not_sent_to_another_site(other, call, trick):
 
 
 def test_absolute_url_on_the_same_origin_is_fine(api, call):
-    assert call(f"{api.url}/v1/users", target="api")["ok"]
+    assert call(f"{api.url}/v1/users", target="api")["status"] == 200
 
 
 def test_target_with_auth_needs_a_base_url(other, call):
@@ -66,14 +66,14 @@ def test_redirect_to_another_site_drops_credentials(api, other, call, auth):
     api.routes["/go"] = (302, {"location": other.url + "/landing"}, "")
     cfg = {"targets": {"t": {"base_url": api.url, "auth": auth, "headers": {"X-Tenant": "home"}}}}
     result = call("go", target="t", config=cfg)
-    assert result["request"]["url"] == other.url + "/landing"
+    assert result["url"] == other.url + "/landing"
     sent = {k.lower() for k in other.seen[0][2]}
     assert not sent & {"authorization", "x-api-key", "x-tenant"}
 
 
 def test_redirect_on_the_same_site_keeps_credentials(api, call):
     api.routes["/v1/old"] = (302, {"location": "/v1/new"}, "")
-    assert call("old", target="api")["ok"]
+    assert call("old", target="api")["status"] == 200
     assert api.seen[1][2]["Authorization"] == f"Bearer {SECRET}"
 
 
@@ -84,7 +84,7 @@ def test_model_cannot_turn_off_tls_for_a_target_with_credentials(call):
 
 def test_secret_never_reaches_the_model(call):
     # The test server echoes all request headers, like httpbin does.
-    result = call("echo", target="api", headers={"X-My-Token": "abc"})
+    result = call("echo", target="api", headers={"X-My-Token": "abc"}, verbose=True)
     assert SECRET not in json.dumps(result)
     assert result["request"]["headers"]["x-my-token"] == "<redacted>"
 
@@ -105,7 +105,7 @@ def test_method_limit_applies_without_naming_the_target(api, call, path):
 
 
 def test_other_paths_on_the_same_host_are_not_limited(api, call):
-    assert call(api.url + "/metrics-other", method="POST")["ok"]
+    assert call(api.url + "/metrics-other", method="POST")["status"] == 200
 
 
 def test_read_only_blocks_writes_everywhere(api, call):

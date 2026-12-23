@@ -22,21 +22,17 @@ import certifi
 import httpx
 
 from .auth import AuthError, resolve_auth
+from .cache import Cache
 from .config import Config, Target
+from .metrics import Metrics
 from .security import PolicyError, SecurityPolicy, origin
+from .shape import ShapeError, dumps, fit, select as pick
 
-# Response headers worth surfacing to the model; the rest are noise.
-_INTERESTING_HEADERS = {
-    "content-type",
-    "content-length",
-    "location",
-    "server",
-    "date",
-    "cache-control",
-    "x-ratelimit-remaining",
-    "x-ratelimit-limit",
-    "retry-after",
-    "www-authenticate",
+# Response headers shown to the model. The first group only matters when something
+# needs attention; `verbose` shows both.
+_USEFUL_HEADERS = {"location", "retry-after", "www-authenticate", "x-ratelimit-remaining"}
+_VERBOSE_HEADERS = _USEFUL_HEADERS | {
+    "content-type", "content-length", "server", "date", "cache-control", "x-ratelimit-limit",
 }
 
 # Header names whose values never belong in the model's context.
@@ -55,11 +51,32 @@ def _is_https_upgrade(old: httpx.URL, new: httpx.URL) -> bool:
 
 
 @dataclass
+class Fetched:
+    """A finished response, before it is made small for the model."""
+
+    status: int
+    headers: dict[str, str]
+    text: str
+    size: int  # bytes received
+    cut: bool  # download stopped at _MAX_DOWNLOAD_BYTES
+    binary: bool
+    method: str
+    url: str
+    redirected: bool
+    elapsed_ms: float
+    sent_headers: dict[str, str]
+
+
+@dataclass
 class RequestError(Exception):
     message: str
 
     def __str__(self) -> str:  # pragma: no cover
         return self.message
+
+
+class BlockedError(RequestError):
+    """Refused by the security policy, nothing was sent."""
 
 
 class HttpClient:
@@ -70,6 +87,8 @@ class HttpClient:
         # in _resolve_verify so we don't re-parse certifi (~150 certs) on
         # every request.
         self._ssl_cache: dict[str, ssl.SSLContext] = {}
+        self.cache = Cache()
+        self.metrics = Metrics()
 
     def _resolve_target(self, name: str | None) -> Target | None:
         if name is None:
@@ -162,12 +181,66 @@ class HttpClient:
         json_body: Any | None = None,
         body: str | None = None,
         target: str | None = None,
+        select: str | None = None,
+        fresh: bool = False,
+        verbose: bool = False,
         timeout: float | None = None,
         verify: bool | str | None = None,
         max_bytes: int | None = None,
     ) -> dict[str, Any]:
-        tgt = self._resolve_target(target)
+        """Make a request and return the result, small enough for the model."""
         method = method.upper()
+        tgt = self._resolve_target(target)
+        label = tgt.name if tgt else "none"
+        ttl = tgt.cache_ttl if tgt and tgt.cache_ttl is not None else self.cfg.defaults.cache_ttl
+        key = None
+        if ttl > 0 and method == "GET" and body is None and json_body is None:
+            key = dumps([target, url, params, headers, verify])
+
+        got: Fetched | None = self.cache.get(key) if key and not fresh else None
+        cached = got is not None
+        if got is None:
+            try:
+                got = await self._fetch(
+                    tgt, url, method, headers, params, json_body, body, timeout, verify
+                )
+            except BlockedError:
+                self.metrics.add("subwire_requests_total", target=label, result="blocked")
+                raise
+            except RequestError:
+                self.metrics.add("subwire_requests_total", target=label, result="error")
+                raise
+            self.metrics.add("subwire_requests_total", target=label, result=str(got.status))
+            self.metrics.add("subwire_request_seconds_total", got.elapsed_ms / 1000, target=label)
+            if key and 200 <= got.status < 300 and not got.cut:
+                self.cache.put(key, target, got, ttl)
+            if method not in {"GET", "HEAD", "OPTIONS"}:
+                self.cache.forget(target)
+        else:
+            self.metrics.add("subwire_cache_hits_total", target=label)
+
+        result = self._shape(
+            got,
+            select=select,
+            verbose=verbose,
+            max_bytes=max_bytes if max_bytes is not None else self.cfg.defaults.max_response_bytes,
+            cached=cached,
+        )
+        self.metrics.sizes(label, 0 if cached else got.size, len(dumps(result).encode()))
+        return result
+
+    async def _fetch(
+        self,
+        tgt: Target | None,
+        url: str,
+        method: str,
+        headers: dict[str, str] | None,
+        params: dict[str, Any] | None,
+        json_body: Any | None,
+        body: str | None,
+        timeout: float | None,
+        verify: bool | str | None,
+    ) -> Fetched:
         current = self._build_url(tgt, url)
         if params:
             current = current.copy_merge_params(params)
@@ -197,9 +270,8 @@ class HttpClient:
             if timeout is not None
             else (tgt.timeout if tgt and tgt.timeout else self.cfg.defaults.timeout)
         )
-        eff_max = max_bytes if max_bytes is not None else self.cfg.defaults.max_response_bytes
 
-        sent = dict(merged)
+        sent, first = dict(merged), current
         started = time.monotonic()
         # Redirects are followed by hand, so that every hop passes the policy and
         # a target's credentials never travel to another origin.
@@ -207,7 +279,7 @@ class HttpClient:
             try:
                 await self.policy.check(current, method, tgt)
             except PolicyError as exc:
-                raise RequestError(f"blocked by security policy: {exc}") from exc
+                raise BlockedError(f"blocked by security policy: {exc}") from exc
 
             try:
                 async with httpx.AsyncClient(
@@ -239,18 +311,31 @@ class HttpClient:
             current = nxt.url
         else:
             raise RequestError(f"too many redirects (more than {_MAX_REDIRECTS})")
-        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
 
-        return self._shape(
-            resp=resp,
-            raw=raw,
+        def hide(text: str) -> str:
+            # A service may echo what it received: keep secrets out of the reply.
+            for secret in secrets:
+                text = text.replace(secret, "<redacted>")
+            return text
+
+        binary = b"\0" in raw[:1000]
+        try:
+            text = "" if binary else raw.decode(resp.encoding or "utf-8", errors="replace")
+        except LookupError:  # unknown charset name
+            text = raw.decode("utf-8", errors="replace")
+
+        return Fetched(
+            status=resp.status_code,
+            headers={k: hide(v) for k, v in resp.headers.items() if k.lower() in _VERBOSE_HEADERS},
+            text=hide(text),
+            size=len(raw),
             cut=cut,
+            binary=binary,
             method=method,
-            final_url=str(current),
-            elapsed_ms=elapsed_ms,
-            max_bytes=eff_max,
-            secrets=secrets,
-            sent_headers=sent,
+            url=hide(str(current)),
+            redirected=current != first,
+            elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+            sent_headers={k: ("<redacted>" if _SECRET_HEADER.search(k) else hide(v)) for k, v in sent.items()},
         )
 
     @staticmethod
@@ -264,62 +349,57 @@ class HttpClient:
                 return b"".join(chunks)[:_MAX_DOWNLOAD_BYTES], True
         return b"".join(chunks), False
 
-    @staticmethod
     def _shape(
-        *,
-        resp: httpx.Response,
-        raw: bytes,
-        cut: bool,
-        method: str,
-        final_url: str,
-        elapsed_ms: float,
-        max_bytes: int,
-        secrets: set[str],
-        sent_headers: dict[str, str],
+        self, got: Fetched, *, select: str | None, verbose: bool, max_bytes: int, cached: bool
     ) -> dict[str, Any]:
-        def hide(text: str) -> str:
-            # A service may echo what it received: keep secrets out of the reply.
-            for secret in secrets:
-                text = text.replace(secret, "<redacted>")
-            return text
-
-        try:
-            text = raw.decode(resp.encoding or "utf-8", errors="replace")
-        except LookupError:  # unknown charset name
-            text = raw.decode("utf-8", errors="replace")
-        text = hide(text)
-        truncated = cut
-        if len(text.encode()) > max_bytes:
-            text = text.encode()[:max_bytes].decode("utf-8", errors="ignore")
-            truncated = True
-
-        # Try to parse JSON bodies into structured data for the model.
-        parsed: Any = text
-        ctype = resp.headers.get("content-type", "")
-        if "json" in ctype.lower() and not truncated:
+        ctype = got.headers.get("content-type", "")
+        note = None
+        body: Any = got.text
+        is_json = False
+        if got.binary:
+            body = f"<binary, {got.size} bytes, {ctype or 'unknown type'}>"
+        elif not got.cut and ("json" in ctype.lower() or got.text.lstrip()[:1] in ("{", "[")):
             try:
-                parsed = json.loads(text)
-            except (json.JSONDecodeError, ValueError):
-                parsed = text
+                body = json.loads(got.text)
+                is_json = True
+            except ValueError:
+                pass
 
-        echo_headers = {
-            k: ("<redacted>" if _SECRET_HEADER.search(k) else hide(v))
-            for k, v in sent_headers.items()
-        }
-        resp_headers = {
-            k: hide(v) for k, v in resp.headers.items() if k.lower() in _INTERESTING_HEADERS
-        }
+        # A select that fails is reported next to the status, never as a failed
+        # request: the call was made, and repeating a POST could do harm.
+        problem = None
+        if select and 200 <= got.status < 300:  # an error answer is shown whole
+            if not is_json:
+                problem = f"select needs a JSON response, this is {ctype or 'not JSON'}"
+            else:
+                try:
+                    body = pick(body, select)
+                except ShapeError as exc:
+                    problem, body = str(exc), None
+        if is_json:
+            body, note = fit(body, max_bytes, self.cfg.defaults.tables)
+        elif len(got.text.encode()) > max_bytes or got.cut:
+            body = got.text.encode()[:max_bytes].decode("utf-8", errors="ignore")
+            note = f"first {len(body.encode())} of {got.size}{'+' if got.cut else ''} bytes"
 
-        return {
-            "request": {
-                "method": method,
-                "url": hide(final_url),
-                "headers": echo_headers,
-            },
-            "status": resp.status_code,
-            "ok": resp.is_success,
-            "elapsed_ms": elapsed_ms,
-            "headers": resp_headers,
-            "body": parsed,
-            "truncated": truncated,
-        }
+        result: dict[str, Any] = {"status": got.status}
+        if verbose:
+            result["request"] = {"method": got.method, "url": got.url, "headers": got.sent_headers}
+            result["headers"] = got.headers
+        else:
+            if got.redirected:
+                result["url"] = got.url
+            if useful := {k: v for k, v in got.headers.items() if k in _USEFUL_HEADERS and (k != "x-ratelimit-remaining" or v in {"0", "1", "2", "3", "4", "5"})}:
+                result["headers"] = useful
+            if not is_json and got.text and "text/plain" not in ctype:
+                result["type"] = ctype.split(";")[0]
+        result["ms"] = 0 if cached else round(got.elapsed_ms)
+        if cached:
+            result["cached"] = True
+        if note:
+            result["truncated"] = note
+        if problem:
+            result["select_error"] = problem
+        if problem is None or body is not None:
+            result["body"] = body
+        return result
