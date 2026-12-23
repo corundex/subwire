@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Corundex/subwire",
+  "title": "subwire",
+  "description": "Call any homelab or web API with few tokens: named targets, macros, TLS per host, access rules.",
+  "repository": {
+    "url": "https://github.com/Corundex/subwire",
+    "source": "github"
+  },
+  "version": "1.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "subwire",
+      "version": "1.2.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

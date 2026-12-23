@@ -28,6 +28,8 @@ ENV SUBWIRE_CONFIG=/etc/subwire/config.yaml \
     SUBWIRE_HOST=0.0.0.0 \
     SUBWIRE_PORT=8080
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+    CMD ["python", "-c", "import os, urllib.request as r; r.urlopen('http://127.0.0.1:' + os.getenv('SUBWIRE_PORT', '8080') + '/healthz', timeout=4)"]
 ENTRYPOINT ["subwire", "--http", "--config", "/etc/subwire/config.yaml"]
 
 # ---------------------------------------------------------------------------

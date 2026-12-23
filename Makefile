@@ -1,6 +1,6 @@
 # subwire — common tasks. Run `make help` to see them.
 
-.PHONY: help config install run http build up down logs clean
+.PHONY: help config install run http up down logs test clean
 
 help:
 	@echo "subwire — common tasks:"
@@ -11,6 +11,7 @@ help:
 	@echo "  make up        build + start in Docker (config baked in), detached"
 	@echo "  make logs      follow the Docker logs"
 	@echo "  make down      stop the Docker container"
+	@echo "  make test      run the tests"
 	@echo "  make clean     remove build artifacts"
 
 config:
@@ -35,6 +36,10 @@ down:
 
 logs:
 	docker compose logs -f
+
+test:
+	pip install -q -e ".[dev]"
+	pytest -q
 
 clean:
 	rm -rf build dist *.egg-info src/*.egg-info

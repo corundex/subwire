@@ -5,7 +5,7 @@ homelab and beyond — from `GET`ting a Prometheus metric, to chatting with a
 local LLM, to calling an authenticated external API and posting the result
 somewhere else.
 
-Status: v1.0 design. Single author, MIT-licensed, intended for a public repo.
+Status: v1.2 design. Single author, MIT-licensed, intended for a public repo.
 
 ---
 
@@ -70,12 +70,11 @@ execution — a surface we'd rather not have.
 ### Non-goals (v0.1)
 - Built-in signed auth schemes (e.g. AWS SigV4). Out of scope to keep the
   dependency surface minimal; `auth.py` is structured so one can be added later.
-- DNS-rebinding-grade network isolation. v0.1 classifies by IP literal and host
-  pattern; it does not re-resolve to defeat rebinding. Documented as a known
+- DNS-rebinding-grade network isolation. Names are resolved and checked before
+  the request, but the connection resolves them again. Documented as a known
   limitation.
-- Response transformation / scraping. This returns status + headers + body
-  (JSON parsed when possible, otherwise text, size-capped). It is an API client,
-  not a content extractor — pair it with a fetch/search MCP for that.
+- Scraping. It is an API client, not a content extractor: pair it with a
+  fetch/search MCP for that. JSON answers are made smaller (`shape.py`).
 
 ---
 
@@ -90,7 +89,11 @@ execution — a surface we'd rather not have.
 │      ├── config.py   load + validate YAML, env overrides     │
 │      ├── security.py SecurityPolicy: allow/deny, scheme gate  │
 │      ├── auth.py     resolve auth scheme → headers/credentials│
-│      └── client.py   build httpx request, exec, shape result  │
+│      ├── client.py   limits, cache, request, redirects        │
+│      ├── shape.py    select, compact tables, shortening       │
+│      ├── macros.py   several requests in one tool call        │
+│      ├── cache.py    GET answers for cache_ttl seconds        │
+│      └── metrics.py  counters for GET /metrics                │
 └────────────────────────────────────────────────────────────┘
         stdio  ──────────────┐         ┌────────── streamable-http
    (Claude Desktop,          │         │           (standalone / docker,
@@ -167,9 +170,17 @@ internal admin box the agent should never touch).
 6. **Secrets** live only in env vars referenced by name in the config; the
    server redacts configured auth headers from any response echo and from logs.
 
-Known limitations (documented, not hidden): no outbound DNS-rebinding defense
-(host classification trusts the literal/pattern, not re-resolved at request
-time); allowlist is glob, not regex.
+7. **Credentials belong to an origin.** With a target, the final URL must have the
+   scheme, host and port of its `base_url`. Redirects are followed by hand: each hop
+   passes the policy, and another origin gets neither credentials nor the target's
+   headers (http → https on the same host is allowed).
+
+8. **Clients** (HTTP mode): a bearer token per client, checked on every request,
+   with a list of targets, a list of macros and read-only. A listed macro is a
+   permission of its own: a client may purge a cache without access to the API.
+
+Known limitations (documented, not hidden): time gap between the DNS check and the
+connection; one machine under two names is two hosts; allowlist is glob, not regex.
 
 ---
 
@@ -215,13 +226,17 @@ global default**.
 
 ## 6. Tool surface
 
-- `http_request(url, method="GET", headers=None, params=None, json_body=None,
-  body=None, target=None, timeout=None, verify=None, max_bytes=None)`
-  → JSON: `{ request:{...}, status, ok, elapsed_ms, headers:{...}, body, truncated }`
-- `list_targets()` → configured targets (with non-secret metadata) + the active
-  security policy summary, so the model can discover what it may call.
+- `http_request(url, method, target, params, select, json_body, body, headers,
+  fresh, verbose, max_bytes, timeout, verify)` → `{status, ms, body}` plus
+  `url`, `headers`, `cached`, `truncated`, `select_error` when they matter.
+- `list_targets(name=None)` → one line per target and macro; details with a name.
+- `run_macro(name, inputs)` → only registered when macros are configured.
 
-Two tools is deliberate: a wide universal verb plus introspection. No
+Tool descriptions are read by the model in every session, so they are kept short
+and details are loaded on demand. A failed `select` is reported next to the status
+and never as a failed request, so that a model does not repeat a POST.
+
+Few tools is deliberate: a wide universal verb plus introspection. No
 convenience `get`/`post` wrappers — they add surface without adding power, since
 `method` defaults to `GET`.
 
@@ -265,8 +280,10 @@ inline in `deploy/Dockerfile` for later.
 
 ## 8. Roadmap
 
-- v0.1: core `http_request` + `list_targets`, YAML config, per-target TLS,
-  selective SSRF policy, stdio + HTTP transports, Docker. (this document)
-- v0.2: request templates / saved requests, optional per-target rate limiting.
-- later: structured response filters (JSONPath extract), optional DNS
-  re-resolution guard, metrics endpoint for self-monitoring.
+- v1.0: core `http_request` + `list_targets`, YAML config, per-target TLS,
+  selective SSRF policy, stdio + HTTP transports, Docker.
+- v1.0.1: credentials bound to their origin, checked redirects, tests.
+- v1.1: `select`, compact tables, shortening, cache, metrics.
+- v1.2: macros, clients, audit log, rate limits.
+- on hold: context store (shared notes and inventory for all clients).
+- later: move to `mcp` 2.x (FastMCP was renamed there; pinned to 1.x for now).

@@ -1,3 +1,4 @@
+<!-- mcp-name: io.github.Corundex/subwire -->
 # subwire
 
 A small, configurable **HTTP/REST MCP server** for talking to everything in your
@@ -7,7 +8,41 @@ somewhere else. One universal `http_request` tool, named per-host profiles,
 per-host TLS control, and a security policy built for a network where reaching
 internal hosts is the *point*.
 
-> Status: v1.0. MIT licensed. Issues and PRs welcome.
+**The same answers for a fraction of the tokens:** 91% fewer on average when the
+model picks the fields it needs, 38% fewer with no change to your prompts
+([how this is measured](#benchmark)).
+
+> MIT licensed. Issues and PRs welcome.
+
+## What each version brings
+
+| Version | What you get | Measured result |
+| --- | --- | --- |
+| **1.2.0** | **Macros:** several requests in one tool call. **Access rules per client:** a token for each, limited to chosen targets. **Audit log** and rate limits. | Three lookups: **3 tool calls → 1** |
+| **1.1.0** | **Smaller answers:** `select` picks fields, lists become compact tables, large answers are shortened with a note instead of cut in the middle. **Cache** and **Prometheus metrics**. | **38% fewer tokens** on average by default, **91% fewer** with `select` |
+| **1.0.1** | **Security:** credentials stay with their target, every redirect is checked, method limits cannot be bypassed. New installs work again (`mcp` 2.x broke them). | Security tests failed: **19 of 24 → 0** |
+| 1.0.0 | First public release: named targets, TLS per host, SSRF protection. | Baseline |
+
+If you run 1.0.0 with credentials in any target, please update.
+
+### Benchmark
+
+Real answers of public APIs, tokens the model has to read:
+
+| Task | v1.0.0 | now | now, with `select` |
+|---|---:|---:|---:|
+| Prometheus: which targets are up? | 850 | 304 (-64%) | 157 (-81%) |
+| Prometheus: free disk space | 577 | 178 (-69%) | 80 (-86%) |
+| GitHub: latest 10 issues | 30,401 | 27,472 (-9%) | 294 (-99%) |
+| GitHub: repositories of a user | 26,521 | 13,823 (-47%) | 359 (-98%) |
+| GitHub: latest 10 releases | 8,712 | 5,708 (-34%) | 231 (-97%) |
+| PyPI: newest version of a package | 18,469 | 15,735 (-14%) | 17 (-99%) |
+| Weather: forecast for tomorrow | 2,550 | 1,774 (-30%) | 475 (-81%) |
+
+Nothing is left out in the "now" column, the same data is only written more
+compactly. Answers full of long texts (GitHub issues) gain little that way, lists
+of numbers gain a lot. Measured in December 2026 with the `o200k_base` tokenizer;
+run it yourself with `python benchmarks/run.py`.
 
 ## Why another HTTP MCP server?
 
@@ -32,22 +67,20 @@ No shell-out to `curl`; the request engine is `httpx`.
 
 ## Install
 
-From source (recommended while it's young):
+```bash
+pip install subwire
+```
+
+Or from source:
 
 ```bash
 git clone https://github.com/Corundex/subwire && cd subwire
 make install          # = pip install .
 ```
 
-Or, once published to PyPI:
-
-```bash
-pip install subwire
-```
-
 Requires Python 3.11+ (for local install) or just Docker (for the server setup —
 nothing to install on the host but Docker itself). Dependencies: `httpx`, `mcp`,
-`pyyaml`. Run `make help` to see all the shortcuts.
+`pyyaml`, `jmespath`, `certifi`. Run `make help` to see all the shortcuts.
 
 ## Quickstart
 
@@ -142,24 +175,42 @@ Make a request. Either pass an absolute `url`, or a `target` + relative `url`.
 
 | arg         | type           | notes                                              |
 | ----------- | -------------- | -------------------------------------------------- |
-| `url`       | string         | absolute, or relative to the target's `base_url`   |
+| `url`       | string         | relative to the target's `base_url`, or absolute   |
 | `method`    | string         | default `GET`                                      |
-| `headers`   | object         | merged over target defaults                        |
+| `target`    | string         | named profile to use                               |
 | `params`    | object         | query string                                       |
+| `select`    | string         | [JMESPath](https://jmespath.org): return only this part of a JSON answer |
 | `json_body` | any            | JSON body (sets Content-Type)                      |
 | `body`      | string         | raw body (non-JSON)                                |
-| `target`    | string         | named profile to use                               |
+| `headers`   | object         | merged over target defaults                        |
+| `fresh`     | bool           | skip the cache                                     |
+| `verbose`   | bool           | also return request and response headers           |
+| `max_bytes` | int            | response body cap                                  |
 | `timeout`   | number         | seconds                                            |
 | `verify`    | bool \| string | TLS override: `true`, `false`, or a CA-bundle path |
-| `max_bytes` | int            | response body cap                                  |
 
-Returns JSON: `{request, status, ok, elapsed_ms, headers, body, truncated}`.
-JSON response bodies are parsed into structured data automatically.
+Returns JSON: `{status, ms, body}`, plus `url` after a redirect, `cached`,
+`truncated` with a note on what was left out, and headers that need attention
+(such as `retry-after`).
+
+**Compact tables.** A list of objects with the same fields is written as columns
+and rows, and fields that are equal everywhere are written once:
+
+```
+[{"metric":{"job":"node","instance":"n1"},"value":1},      {"same":{"metric.job":"node"},
+ {"metric":{"job":"node","instance":"n2"},"value":1},  →    "columns":["metric.instance","value"],
+ {"metric":{"job":"node","instance":"n3"},"value":0}]       "rows":[["n1",1],["n2",1],["n3",0]]}
+```
+
+Nothing is lost. Turn it off with `defaults.tables: false`.
 
 ### `list_targets`
-Lists configured targets (base URL, allowed methods, TLS posture, auth type — no
-secrets) and the active security policy. Good first call so the model knows what
-it may reach.
+Lists the targets and macros, one line each. With a `name`: all settings of that
+target (no secrets). Good first call so the model knows what it may reach.
+
+### `run_macro`
+Runs a [macro](#macros) from your config. The tool only exists when you have
+macros, so it costs nothing otherwise.
 
 ## Configuration
 
@@ -173,7 +224,7 @@ defaults:
                                     # (use `true` for public-only, `false` to disable)
   allow_http: true             # permit plain http://
   read_only: false             # true => only GET/HEAD/OPTIONS
-  max_response_bytes: 100000
+  max_response_bytes: 40000    # about 10,000 tokens
   follow_redirects: true
 
 security:
@@ -263,6 +314,80 @@ handy when a Docker volume mount is wrong.
 > pattern Y" map, since it adds config surface for no capability the two scopes
 > don't already cover.
 
+### Macros
+
+Several requests in one tool call. The model sees one line of description and the
+final answer, not the steps in between:
+
+```yaml
+targets:
+  cloudflare:
+    base_url: https://api.cloudflare.com/client/v4
+    auth: { type: bearer, token_env: CLOUDFLARE_TOKEN }
+
+macros:
+  purge_site:
+    description: Clear the Cloudflare cache of a site
+    inputs: { zone: "domain, e.g. example.com" }
+    steps:
+      - { name: zone, target: cloudflare, url: /zones, params: { name: "${zone}" }, select: "result[0].id" }
+      - { target: cloudflare, method: POST, url: "/zones/${steps.zone}/purge_cache",
+          json_body: { purge_everything: true }, select: success }
+```
+
+`${input}` and `${steps.<name>}` fill in values. A step that fails or finds
+nothing ends the macro. `returns: all` returns the result of every step, which
+makes a health overview of several services a single call. `defaults: { zone: ... }`
+makes an input optional.
+
+### Cache and rate limits
+
+```yaml
+targets:
+  github:
+    base_url: https://api.github.com
+    cache_ttl: 60       # keep GET answers for 60 seconds (default: off)
+    rate_limit: 30      # at most 30 requests per minute (default: no limit)
+```
+
+The full answer is cached, so asking for other fields does not call the service
+again. A write to a target clears its cache.
+
+### Several clients
+
+By default, everyone who can reach the HTTP server can use it. With `clients`,
+each one needs its own token and gets only what you allow:
+
+```yaml
+clients:
+  laptop:
+    token_env: LAPTOP_TOKEN          # openssl rand -hex 32
+  local-llm:
+    token_env: LOCAL_LLM_TOKEN
+    targets: [prometheus]            # only these, and no other URLs
+    read_only: true
+    macros: [purge_site]             # may run this, although it cannot use cloudflare directly
+```
+
+```bash
+claude mcp add --transport http --scope user subwire http://subwire.home.lan/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Use HTTPS (your reverse proxy) when the network is not trusted. Over stdio there
+are no clients: the program runs as you.
+
+### Metrics and audit log
+
+In HTTP mode, `GET /metrics` serves Prometheus counters: requests by target,
+client and result, time, cache hits, bytes and estimated tokens saved. It has no
+secrets, but it is open to everyone who can reach the port: `defaults.metrics: false`
+turns it off. `GET /healthz` answers `ok`.
+
+`defaults.audit_log: stderr` (or a file path) writes one JSON line per request:
+time, client, target, method, address without the query, result. Bodies are never
+logged.
+
 ### Environment overrides
 
 `SUBWIRE_CONFIG`, `SUBWIRE_HOST`, `SUBWIRE_PORT`, `SUBWIRE_READ_ONLY`,
@@ -315,17 +440,24 @@ private IPs. Instead, evaluated in order:
 
 1. `deny_hosts` glob match → refused.
 2. `http://` with `allow_http: false` → refused.
-3. method not permitted (read-only mode and/or target allowlist) → refused.
+3. method not permitted (read-only mode and/or target allowlist) → refused. This
+   also holds for a call that uses the target's address without naming it.
 4. address class: **link-local/cloud-metadata blocked by default**
    (`allow_metadata: false`); loopback/private allowed if enabled; public allowed.
+   Names are resolved first, so a name that points to a blocked address is refused.
 
-TLS verification is per-target and never silently disabled globally. Secrets stay
-in env vars and configured auth headers are redacted from echoed requests.
+Every redirect goes through the same checks.
 
-**Known limitations:** no DNS-rebinding defense in the outbound classifier
-(hosts are matched by literal/pattern, not re-resolved at request time, so
-an attacker who controls a name in your allow-list could rebind it to a
-denied address); allow/deny are globs, not regex.
+**Credentials** stay in env vars and go only to the origin of their target: a full
+URL to another site is refused, and a redirect to another site drops them. They
+are removed from everything the model sees, even when a service echoes them.
+TLS verification for a target with credentials can only be relaxed in the config.
+
+**Known limitations:** a name is resolved once for the check and again for the
+request, so a hostile DNS server could answer differently the second time. The
+same machine under another name or IP is not recognised as the same target: use
+`clients` with a `targets` list if a limit has to be strict. Allow/deny are globs,
+not regex.
 
 ## Troubleshooting
 

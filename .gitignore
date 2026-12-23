@@ -8,3 +8,5 @@ build/
 config.yaml
 *.pem
 .env
+benchmarks/data/
+.pytest_cache/
