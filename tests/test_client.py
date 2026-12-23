@@ -135,3 +135,10 @@ def test_rate_limit(api, monkeypatch):
     with pytest.raises(RequestError, match="2 requests per minute; try again in"):
         go()
     assert len(api.seen) == 2
+
+
+def test_docker_logs_are_readable(api, client):
+    frame = lambda stream, text: bytes([stream, 0, 0, 0]) + len(text).to_bytes(4, "big") + text
+    logs = frame(1, b"started\n") + frame(2, b"\x1b[31mbad\x1b[0m thing\n") + frame(1, "gr\u00fcn\n".encode())
+    api.routes["/logs"] = (200, {"content-type": "application/vnd.docker.multiplexed-stream"}, logs + frame(1, b"cut off")[:-4])
+    assert client.ask("/logs", target="live")["body"] == "started\nbad thing\ngr\u00fcn\ncut"

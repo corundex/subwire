@@ -10,7 +10,8 @@
 
 Values are filled in with ${input} or ${steps.<name>.<JMESPath>}. The model sees
 only the final answer, not what the steps in between returned. The first step
-that fails ends the macro, so later steps never run on missing data.
+that fails ends the macro, so later steps never run on missing data. A step with
+`optional: true` is reported under "failed" instead, and the macro goes on.
 """
 
 from __future__ import annotations
@@ -86,32 +87,41 @@ async def run(client: "HttpClient", macro: Macro, given: dict[str, Any], caller:
 
     received = 0
     done: dict[str, Any] = {}
+    failed: dict[str, str] = {}  # optional steps only; later steps find no value for them
     name = ""
     try:
         data = {**_inputs(macro, given), "steps": done}
         for number, step in enumerate(macro.steps, 1):
             name = step.name or str(number)
-            got, cached = await client.call(
-                target=step.target,
-                url=fill(step.url, data, in_url=True),
-                method=step.method,
-                headers=fill(step.headers, data) or None,
-                params=fill(step.params, data) or None,
-                json_body=fill(step.json_body, data),
-                caller=limits,
-                as_client=caller.name if caller else None,
-                macro=macro.name,
-            )
-            received += 0 if cached else got.size
-            body, is_json = client.parse(got)
-            if not 200 <= got.status < 300:
-                return {"error": f"step {name} answered {got.status}", "done": list(done), "body": fit(body, 2000)[0] if is_json else got.text[:2000]}
-            done[name] = pick(body, step.select) if step.select else body
+            try:
+                got, cached = await client.call(
+                    target=step.target,
+                    url=fill(step.url, data, in_url=True),
+                    method=step.method,
+                    headers=fill(step.headers, data) or None,
+                    params=fill(step.params, data) or None,
+                    json_body=fill(step.json_body, data),
+                    caller=limits,
+                    as_client=caller.name if caller else None,
+                    macro=macro.name,
+                )
+                received += 0 if cached else got.size
+                body, is_json = client.parse(got)
+                if not 200 <= got.status < 300:
+                    if step.optional:
+                        failed[name] = f"answered {got.status}"
+                        continue
+                    return {"error": f"step {name} answered {got.status}", "done": list(done), "body": fit(body, 2000)[0] if is_json else got.text[:2000]}
+                done[name] = pick(body, step.select) if step.select else body
+            except (MacroError, ShapeError, RequestError) as exc:
+                if not step.optional:
+                    raise
+                failed[name] = str(exc)
     except (MacroError, ShapeError, RequestError) as exc:
         return {"error": f"step {name}: {exc}" if name else str(exc), "done": list(done)}
 
-    body = done if macro.returns == "all" else done[name]
+    body = done if macro.returns == "all" else done.get(name)
     body, note = fit(body, client.cfg.defaults.max_response_bytes, client.cfg.defaults.tables)
-    result = {"done": list(done), **({"truncated": note} if note else {}), "body": body}
+    result = {"done": list(done), **({"failed": failed} if failed else {}), **({"truncated": note} if note else {}), "body": body}
     client.metrics.sizes(f"macro:{macro.name}", received, len(dumps(result).encode()))
     return result

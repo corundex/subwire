@@ -164,6 +164,7 @@ class Step:
     headers: dict[str, Any] = field(default_factory=dict)
     json_body: Any = None
     select: str | None = None
+    optional: bool = False  # when it fails, report that and go on
 
 
 @dataclass

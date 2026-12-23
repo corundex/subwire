@@ -46,6 +46,19 @@ _MAX_REDIRECTS = 10
 _MAX_DOWNLOAD_BYTES = 20_000_000
 
 
+_ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _docker_log(raw: bytes) -> bytes:
+    """Docker sends logs in frames: 1 byte stream, 3 zero bytes, 4 bytes length, text."""
+    parts, at = [], 0
+    while at + 8 <= len(raw):
+        end = at + 8 + int.from_bytes(raw[at + 4 : at + 8], "big")
+        parts.append(raw[at + 8 : end])
+        at = end
+    return _ANSI.sub(b"", b"".join(parts))  # colours cost tokens and say nothing
+
+
 def _is_https_upgrade(old: httpx.URL, new: httpx.URL) -> bool:
     """http://host -> https://host on the default ports."""
     (s1, h1, p1), (s2, h2, p2) = origin(old), origin(new)
@@ -389,6 +402,9 @@ class HttpClient:
                 text = text.replace(secret, "<redacted>")
             return text
 
+        size = len(raw)
+        if "docker.multiplexed-stream" in resp.headers.get("content-type", ""):
+            raw = _docker_log(raw)
         binary = b"\0" in raw[:1000]
         try:
             text = "" if binary else raw.decode(resp.encoding or "utf-8", errors="replace")
@@ -399,7 +415,7 @@ class HttpClient:
             status=resp.status_code,
             headers={k: hide(v) for k, v in resp.headers.items() if k.lower() in _VERBOSE_HEADERS},
             text=hide(text),
-            size=len(raw),
+            size=size,
             cut=cut,
             binary=binary,
             method=method,

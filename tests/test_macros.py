@@ -112,3 +112,18 @@ def test_without_a_list_the_client_limits_apply(api, go):
 def test_mistakes_in_the_config_are_found_at_start(macro, text):
     with pytest.raises(ConfigError, match=text):
         Config.from_dict({"targets": {"cf": {}}, "macros": {"m": macro}})
+
+
+def test_an_optional_step_may_fail(api, go):
+    api.routes["/down"] = (503, {}, "no")
+    api.routes["/up"] = (200, {}, {"n": 1})
+    steps = [
+        {"name": "down", "target": "cf", "url": "/down", "optional": True},
+        {"name": "empty", "target": "cf", "url": "/up", "select": "nope", "optional": True},
+        {"name": "up", "target": "cf", "url": "/up", "select": "n"},
+    ]
+    result = go("m", macros={"m": {"steps": steps, "returns": "all"}})
+    assert result["body"] == {"up": 1} and result["failed"]["down"] == "answered 503" and "empty" in result["failed"]
+    # a later step that needs the missing value still ends the macro
+    steps.append({"target": "cf", "url": "/x/${steps.down}"})
+    assert "no value" in go("m", macros={"m": {"steps": steps}})["error"]

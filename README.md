@@ -18,6 +18,7 @@ model picks the fields it needs, 38% fewer with no change to your prompts
 
 | Version | What you get | Measured result |
 | --- | --- | --- |
+| **1.3.0** | **Docker logs** are readable. **Optional macro steps:** one overview of many machines, also when some are off. | Containers of 10 machines: **10 tool calls → 1** |
 | **1.2.0** | **Macros:** several requests in one tool call. **Access rules per client:** a token for each, limited to chosen targets. **Audit log** and rate limits. | Three lookups: **3 tool calls → 1** |
 | **1.1.0** | **Smaller answers:** `select` picks fields, lists become compact tables, large answers are shortened with a note instead of cut in the middle. **Cache** and **Prometheus metrics**. | **38% fewer tokens** on average by default, **91% fewer** with `select` |
 | **1.0.1** | **Security:** credentials stay with their target, every redirect is checked, method limits cannot be bypassed. New installs work again (`mcp` 2.x broke them). | Security tests failed: **19 of 24 → 0** |
@@ -336,9 +337,19 @@ macros:
 ```
 
 `${input}` and `${steps.<name>}` fill in values. A step that fails or finds
-nothing ends the macro. `returns: all` returns the result of every step, which
+nothing ends the macro, unless it has `optional: true`: then it is listed under
+`failed` and the macro goes on. `returns: all` returns the result of every step, which
 makes a health overview of several services a single call. `defaults: { zone: ... }`
 makes an input optional.
+
+### Docker
+
+If a Docker host offers its API on the network, a target with
+`base_url: http://<host>:2375` and `allowed_methods: [GET]` lists containers
+(`/containers/json`) and reads logs (`/containers/<name>/logs?stdout=1&stderr=1&tail=50`).
+Know what you allow: reading a container's details also shows its environment
+variables, often with passwords in them, and this port gives full control of the
+host to everyone who can reach it.
 
 ### Cache and rate limits
 

@@ -285,5 +285,6 @@ inline in `deploy/Dockerfile` for later.
 - v1.0.1: credentials bound to their origin, checked redirects, tests.
 - v1.1: `select`, compact tables, shortening, cache, metrics.
 - v1.2: macros, clients, audit log, rate limits.
+- v1.3: Docker logs, optional macro steps.
 - on hold: context store (shared notes and inventory for all clients).
 - later: move to `mcp` 2.x (FastMCP was renamed there; pinned to 1.x for now).
