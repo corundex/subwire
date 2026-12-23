@@ -5,7 +5,7 @@ homelab and beyond — from `GET`ting a Prometheus metric, to chatting with a
 local LLM, to calling an authenticated external API and posting the result
 somewhere else.
 
-Status: v1.2 design. Single author, MIT-licensed, intended for a public repo.
+Status: v1.4 design. Single author, MIT-licensed, intended for a public repo.
 
 ---
 

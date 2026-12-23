@@ -1,4 +1,5 @@
 # subwire configuration — annotated example.
+# More examples to copy: https://github.com/Corundex/subwire/blob/main/docs/examples.md
 # Copy to config.yaml and edit (or just run `subwire`, which auto-creates
 # config.yaml from this file on first run). Every setting resolves by precedence:
 #   explicit tool argument  >  target value  >  defaults below.
@@ -117,6 +118,26 @@ targets:
 #   portainer:
 #     base_url: https://portainer.home.lan
 #     auth: { type: apikey, header: X-API-Key, value_env: PORTAINER_KEY }
+#
+#   # Containers and logs of a Docker host. Needs a small read-only proxy container,
+#   # setup: https://github.com/Corundex/subwire/blob/main/docs/examples.md#docker-containers-and-logs
+#   docker:
+#     base_url: http://docker-proxy:2375
+#     allowed_methods: [GET]
+#     # call: http_request(target="docker", url="/containers/json", params={"all":1},
+#     #                    select="[].{name:Names[0],status:Status}")
+#     # call: http_request(target="docker", url="/containers/nginx/logs",
+#     #                    params={"stdout":1,"stderr":1,"tail":50})
+#
+#   # A service whose access tokens expire; subwire renews them (here: Google)
+#   search-console:
+#     base_url: https://searchconsole.googleapis.com
+#     auth:
+#       type: oauth2
+#       token_url: https://oauth2.googleapis.com/token
+#       client_id_env: GOOGLE_CLIENT_ID
+#       client_secret_env: GOOGLE_CLIENT_SECRET
+#       refresh_token_env: GOOGLE_REFRESH_TOKEN
 #
 #   # The one box you CAN'T re-issue a cert for (vendor appliance, etc.)
 #   legacy-appliance:

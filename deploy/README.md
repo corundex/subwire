@@ -12,7 +12,8 @@ Copy this folder out of the code repo to somewhere you own (and, recommended,
 ## Setup
 
 ```bash
-# 1. Edit your config — add your homelab targets:
+# 1. Get the example config, then add your targets:
+curl -fsSL https://raw.githubusercontent.com/Corundex/subwire/main/config.example.yaml -o config.yaml
 nano config.yaml
 
 # 2. (optional) Using an internal CA? Drop the root cert here and point
@@ -25,6 +26,9 @@ cp .env.example .env && nano .env
 # 4. Build (pulls pinned subwire + bakes your data) and start:
 docker compose up -d --build
 ```
+
+Targets to copy (Docker containers and logs, Prometheus, Home Assistant, Google and
+more): [examples](https://github.com/Corundex/subwire/blob/main/docs/examples.md).
 
 The MCP endpoint is then `http://<host>:8081/mcp` — point Claude Desktop at it
 via `mcp-remote`.

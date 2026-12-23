@@ -18,7 +18,8 @@ model picks the fields it needs, 38% fewer with no change to your prompts
 
 | Version | What you get | Measured result |
 | --- | --- | --- |
-| **1.3.0** | **Docker logs** are readable. **Optional macro steps:** one overview of many machines, also when some are off. | Containers of 10 machines: **10 tool calls → 1** |
+| **1.4.0** | **OAuth 2.0:** use APIs whose tokens expire, such as Google; subwire renews them itself. **[Examples](https://github.com/Corundex/subwire/blob/main/docs/examples.md)** for Docker, Home Assistant, Google and more. | A Google login lasts: **1 hour → until you revoke it** |
+| **1.3.0** | **Docker logs** are readable ([how to set it up](https://github.com/Corundex/subwire/blob/main/docs/examples.md#docker-containers-and-logs)). **Optional macro steps:** one overview of many machines, also when some are off. | Containers of 10 machines: **10 tool calls → 1** |
 | **1.2.0** | **Macros:** several requests in one tool call. **Access rules per client:** a token for each, limited to chosen targets. **Audit log** and rate limits. | Three lookups: **3 tool calls → 1** |
 | **1.1.0** | **Smaller answers:** `select` picks fields, lists become compact tables, large answers are shortened with a note instead of cut in the middle. **Cache** and **Prometheus metrics**. | **38% fewer tokens** on average by default, **91% fewer** with `select` |
 | **1.0.1** | **Security:** credentials stay with their target, every redirect is checked, method limits cannot be bypassed. New installs work again (`mcp` 2.x broke them). | Security tests failed: **19 of 24 → 0** |
@@ -120,6 +121,21 @@ The MCP endpoint is then `http://<host>:8080/mcp`. Point your client at it
 > No config at all? `subwire` still runs — it just has no named targets, and you
 > pass full URLs directly. Default policy: reach LAN + public, block cloud
 > metadata.
+
+## Examples
+
+Ready-made config to copy, each with the setup steps:
+
+| You want to | Example |
+| --- | --- |
+| See containers and read their logs | [Docker](https://github.com/Corundex/subwire/blob/main/docs/examples.md#docker-containers-and-logs), [several hosts](https://github.com/Corundex/subwire/blob/main/docs/examples.md#several-docker-hosts-in-one-call), [Portainer](https://github.com/Corundex/subwire/blob/main/docs/examples.md#portainer) |
+| Check your servers | [Prometheus](https://github.com/Corundex/subwire/blob/main/docs/examples.md#prometheus), [Proxmox](https://github.com/Corundex/subwire/blob/main/docs/examples.md#proxmox) |
+| Read sensors, switch lights | [Home Assistant](https://github.com/Corundex/subwire/blob/main/docs/examples.md#home-assistant) |
+| Use your own model | [Ollama or llama.cpp](https://github.com/Corundex/subwire/blob/main/docs/examples.md#local-llm-ollama-or-llamacpp) |
+| Get a message on your phone | [ntfy](https://github.com/Corundex/subwire/blob/main/docs/examples.md#notifications-with-ntfy) |
+| Look after repositories and sites | [GitHub](https://github.com/Corundex/subwire/blob/main/docs/examples.md#github), [Cloudflare](https://github.com/Corundex/subwire/blob/main/docs/examples.md#cloudflare) |
+| Know your visitors, searches and earnings | [Google Search Console, Analytics, AdSense](https://github.com/Corundex/subwire/blob/main/docs/examples.md#google-search-console-analytics-and-adsense) |
+| Something else with an HTTP API | [How to add a service](https://github.com/Corundex/subwire/blob/main/docs/examples.md#how-to-add-a-service) |
 
 ## Connecting it
 
@@ -262,6 +278,8 @@ auth: { type: bearer, token_env: SVC_TOKEN }
 auth: { type: apikey, header: X-API-Key, value_env: SVC_KEY }
 ```
 
+[Where to put the values](https://github.com/Corundex/subwire/blob/main/docs/examples.md#where-to-put-tokens-and-passwords), with and without Docker.
+
 **OAuth 2.0**, for services whose access tokens expire, such as Google. subwire
 gets the tokens and renews them itself; the model never sees any of them:
 
@@ -278,9 +296,8 @@ targets:
       refresh_token_env: GOOGLE_REFRESH_TOKEN   # leave out for client credentials
 ```
 
-[`deploy/google-login.py`](deploy/google-login.py) signs in to Google once
-(read-only: Search Console, Analytics, AdSense) and writes the three values to
-`.env`. Services that replace the refresh token on every use are not supported.
+For Google, a small script signs in once and saves the three values:
+[step by step](https://github.com/Corundex/subwire/blob/main/docs/examples.md#google-search-console-analytics-and-adsense). Services that replace the refresh token on every use are not supported.
 
 Need a scheme that isn't built in? `auth.py` is a small, self-contained module
 with a clear shape — add a case and you're done.
@@ -362,14 +379,22 @@ nothing ends the macro, unless it has `optional: true`: then it is listed under
 makes a health overview of several services a single call. `defaults: { zone: ... }`
 makes an input optional.
 
-### Docker
+### Docker containers and logs
 
-If a Docker host offers its API on the network, a target with
-`base_url: http://<host>:2375` and `allowed_methods: [GET]` lists containers
-(`/containers/json`) and reads logs (`/containers/<name>/logs?stdout=1&stderr=1&tail=50`).
-Know what you allow: reading a container's details also shows its environment
-variables, often with passwords in them, and this port gives full control of the
-host to everyone who can reach it.
+subwire can list containers and read their logs through the Docker API. Docker keeps
+that API in a file on the host, so you need a small read-only proxy next to it:
+[setup in three steps](https://github.com/Corundex/subwire/blob/main/docs/examples.md#docker-containers-and-logs). The target is then:
+
+```yaml
+targets:
+  docker:
+    base_url: http://docker-proxy:2375
+    allowed_methods: [GET]
+```
+
+Know what you allow: the details of a container include its environment variables,
+often with passwords in them. Do not open Docker's own port 2375 to your network: it
+gives full control of the host to everyone who can reach it.
 
 ### Cache and rate limits
 
@@ -439,6 +464,7 @@ no volume mounts.
 
 ```bash
 cp -r deploy ~/subwire-deploy     # copy the template out of the code repo
+cp config.example.yaml ~/subwire-deploy/config.yaml
 cd ~/subwire-deploy
 nano config.yaml                  # add your targets
 docker compose up -d --build      # pulls subwire + bakes your data
