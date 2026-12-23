@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import secrets
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -29,6 +30,15 @@ SCOPES = [
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 ENV = Path(__file__).resolve().parent / ".env"
+
+
+def trusted() -> ssl.SSLContext:
+    """Python from python.org for macOS comes without root certificates: use the system's."""
+    context = ssl.create_default_context()
+    system = Path("/etc/ssl/cert.pem")
+    if not context.cert_store_stats()["x509_ca"] and system.exists():
+        context.load_verify_locations(system)
+    return context
 
 
 def save(values: dict[str, str]) -> None:
@@ -49,6 +59,14 @@ def main() -> None:
     app = json.loads(Path(sys.argv[1]).expanduser().read_text()).get("installed")
     if not app:
         sys.exit('This is not a client of type "Desktop app".')
+
+    tls = trusted()
+    try:  # find connection problems before the user signs in
+        urllib.request.urlopen(TOKEN_URL, b"", timeout=30, context=tls)
+    except urllib.error.HTTPError:
+        pass  # an empty request is refused, so Google can be reached
+    except urllib.error.URLError as exc:
+        sys.exit(f"Could not reach Google: {exc.reason}")
 
     state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
@@ -87,7 +105,7 @@ def main() -> None:
         "code_verifier": verifier, "grant_type": "authorization_code", "redirect_uri": redirect,
     }).encode()
     try:
-        with urllib.request.urlopen(TOKEN_URL, form, timeout=30) as resp:
+        with urllib.request.urlopen(TOKEN_URL, form, timeout=30, context=tls) as resp:
             token = json.load(resp)
     except urllib.error.HTTPError as exc:
         sys.exit(f"Google refused the login: {exc.code} {json.load(exc).get('error', '')}")
