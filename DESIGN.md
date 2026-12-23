@@ -64,7 +64,7 @@ execution — a surface we'd rather not have.
   a flag. Runs bare or in Docker.
 - **Secrets out of the config file**: auth values come from environment
   variables referenced by name.
-- **Pluggable auth**: `none | basic | bearer | apikey` built in, with a small,
+- **Pluggable auth**: `none | basic | bearer | apikey | oauth2` built in, with a small,
   self-contained `auth.py` that's easy to extend with another scheme if needed.
 
 ### Non-goals (v0.1)

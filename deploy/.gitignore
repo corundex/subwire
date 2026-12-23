@@ -9,3 +9,4 @@
 # uncomment these:
 # config.yaml
 # certs/*.pem
+.env.new

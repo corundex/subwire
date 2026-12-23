@@ -28,7 +28,7 @@ class ConfigError(ValueError):
 
 @dataclass
 class AuthConfig:
-    type: str = "none"  # none | basic | bearer | apikey
+    type: str = "none"  # none | basic | bearer | apikey | oauth2
     # basic
     username_env: str | None = None
     password_env: str | None = None
@@ -37,14 +37,22 @@ class AuthConfig:
     # apikey
     header: str | None = None
     value_env: str | None = None
+    # oauth2: with a refresh token, or client credentials when there is none
+    token_url: str | None = None
+    client_id_env: str | None = None
+    client_secret_env: str | None = None
+    refresh_token_env: str | None = None
+    scope: str | None = None
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> "AuthConfig":
         if not isinstance(d, dict):
             raise ConfigError("auth must be a mapping")
         t = d.get("type", "none")
-        if t not in {"none", "basic", "bearer", "apikey"}:
+        if t not in {"none", "basic", "bearer", "apikey", "oauth2"}:
             raise ConfigError(f"unknown auth type: {t!r}")
+        if t == "oauth2" and not str(d.get("token_url") or "").startswith(("https://", "http://")):
+            raise ConfigError("oauth2 auth needs a token_url")
         return AuthConfig(
             type=t,
             username_env=d.get("username_env"),
@@ -52,6 +60,11 @@ class AuthConfig:
             token_env=d.get("token_env"),
             header=d.get("header"),
             value_env=d.get("value_env"),
+            token_url=d.get("token_url"),
+            client_id_env=d.get("client_id_env"),
+            client_secret_env=d.get("client_secret_env"),
+            refresh_token_env=d.get("refresh_token_env"),
+            scope=d.get("scope"),
         )
 
 

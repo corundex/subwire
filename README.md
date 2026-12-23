@@ -262,6 +262,26 @@ auth: { type: bearer, token_env: SVC_TOKEN }
 auth: { type: apikey, header: X-API-Key, value_env: SVC_KEY }
 ```
 
+**OAuth 2.0**, for services whose access tokens expire, such as Google. subwire
+gets the tokens and renews them itself; the model never sees any of them:
+
+```yaml
+targets:
+  search-console:
+    base_url: https://searchconsole.googleapis.com
+    allowed_methods: [GET, POST]
+    auth:
+      type: oauth2
+      token_url: https://oauth2.googleapis.com/token
+      client_id_env: GOOGLE_CLIENT_ID
+      client_secret_env: GOOGLE_CLIENT_SECRET
+      refresh_token_env: GOOGLE_REFRESH_TOKEN   # leave out for client credentials
+```
+
+[`deploy/google-login.py`](deploy/google-login.py) signs in to Google once
+(read-only: Search Console, Analytics, AdSense) and writes the three values to
+`.env`. Services that replace the refresh token on every use are not supported.
+
 Need a scheme that isn't built in? `auth.py` is a small, self-contained module
 with a clear shape — add a case and you're done.
 

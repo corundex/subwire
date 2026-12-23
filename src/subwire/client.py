@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 import certifi
 import httpx
 
-from .auth import AuthError, resolve_auth
+from .auth import AuthError, OAuth2, resolve_auth
 from .cache import Cache
 from .config import ClientConfig, Config, Target
 from .metrics import Metrics
@@ -103,6 +103,7 @@ class HttpClient:
         # every request.
         self._ssl_cache: dict[str, ssl.SSLContext] = {}
         self.cache = Cache()
+        self.oauth2 = OAuth2()
         self.metrics = Metrics()
         self._recent: dict[str, deque[float]] = defaultdict(deque)
 
@@ -336,7 +337,16 @@ class HttpClient:
         private = {"authorization", "proxy-authorization", "cookie"}
         if tgt:
             try:
-                auth_headers, secrets = resolve_auth(tgt.auth)
+                if tgt.auth.type == "oauth2":
+                    # Nothing leaves, not even for a token, if the call itself is refused
+                    await self.policy.check(current, method, tgt)
+                    auth_headers, secrets = await self.oauth2.resolve(
+                        tgt.auth, self._resolve_verify(tgt, None), tgt.timeout or self.cfg.defaults.timeout
+                    )
+                else:
+                    auth_headers, secrets = resolve_auth(tgt.auth)
+            except PolicyError as exc:
+                raise BlockedError(f"blocked by security policy: {exc}") from exc
             except AuthError as exc:
                 raise RequestError(f"auth error for target {tgt.name!r}: {exc}")
             merged.update(auth_headers)
@@ -395,6 +405,10 @@ class HttpClient:
             current = nxt.url
         else:
             raise RequestError(f"too many redirects (more than {_MAX_REDIRECTS})")
+
+        if resp.status_code == 401:
+            for secret in secrets:
+                self.oauth2.forget(secret)
 
         def hide(text: str) -> str:
             # A service may echo what it received: keep secrets out of the reply.
