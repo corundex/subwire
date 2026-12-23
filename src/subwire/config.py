@@ -66,6 +66,7 @@ class Target:
     timeout: float | None = None
     description: str = ""  # shown to the model in list_targets
     cache_ttl: float | None = None  # seconds; None => inherit global default
+    rate_limit: int | None = None  # requests per minute
 
     @staticmethod
     def from_dict(name: str, d: dict[str, Any]) -> "Target":
@@ -84,6 +85,7 @@ class Target:
             timeout=d.get("timeout"),
             description=str(d.get("description") or ""),
             cache_ttl=None if d.get("cache_ttl") is None else float(d["cache_ttl"]),
+            rate_limit=None if d.get("rate_limit") is None else int(d["rate_limit"]),
         )
 
 
@@ -118,6 +120,7 @@ class Defaults:
     tables: bool = True  # write lists of similar objects as columns + rows
     cache_ttl: float = 0  # seconds to keep GET responses, 0 = off
     metrics: bool = True  # GET /metrics in HTTP mode
+    audit_log: str | None = None  # "stderr" or a file path: one JSON line per request
     follow_redirects: bool = True
     # Streamable-HTTP transport DNS-rebinding protection. The MCP SDK rejects
     # requests whose Host header isn't in `allowed_hosts` (defaults to
@@ -140,6 +143,7 @@ class Defaults:
             tables=bool(d.get("tables", True)),
             cache_ttl=float(d.get("cache_ttl", 0)),
             metrics=bool(d.get("metrics", True)),
+            audit_log=str(d["audit_log"]) if d.get("audit_log") else None,
             follow_redirects=bool(d.get("follow_redirects", True)),
             allowed_hosts=[str(h) for h in (d.get("allowed_hosts") or [])],
             disable_dns_rebinding_protection=bool(
@@ -149,10 +153,94 @@ class Defaults:
 
 
 @dataclass
+class Step:
+    """One request of a macro."""
+
+    url: str
+    name: str | None = None
+    target: str | None = None
+    method: str = "GET"
+    params: dict[str, Any] = field(default_factory=dict)
+    headers: dict[str, Any] = field(default_factory=dict)
+    json_body: Any = None
+    select: str | None = None
+
+
+@dataclass
+class Macro:
+    name: str
+    steps: list[Step]
+    description: str = ""
+    inputs: dict[str, str] = field(default_factory=dict)  # name -> what it is
+    defaults: dict[str, Any] = field(default_factory=dict)
+    returns: str = "last"  # last | all
+
+    @staticmethod
+    def from_dict(name: str, d: dict[str, Any], targets: dict[str, Target]) -> "Macro":
+        if not isinstance(d, dict) or not d.get("steps"):
+            raise ConfigError(f"macro {name!r} needs a list of steps")
+        steps = []
+        for raw in d["steps"]:
+            if not isinstance(raw, dict) or "url" not in raw:
+                raise ConfigError(f"macro {name!r}: each step needs a url")
+            if unknown := raw.keys() - Step.__dataclass_fields__.keys():
+                raise ConfigError(f"macro {name!r}: unknown step setting {', '.join(sorted(unknown))}")
+            step = Step(**raw)
+            if step.target is not None and step.target not in targets:
+                raise ConfigError(f"macro {name!r}: unknown target {step.target!r}")
+            steps.append(step)
+        inputs, defaults = {}, dict(d.get("defaults") or {})
+        for key, text in (d.get("inputs") or {}).items():
+            inputs[key] = str(text or "")
+        if "steps" in inputs:
+            raise ConfigError(f"macro {name!r}: an input cannot be called 'steps'")
+        if unknown := defaults.keys() - inputs.keys():
+            raise ConfigError(f"macro {name!r}: default for unknown input {', '.join(sorted(unknown))}")
+        returns = d.get("returns", "last")
+        if returns not in {"last", "all"}:
+            raise ConfigError(f"macro {name!r}: returns must be 'last' or 'all'")
+        return Macro(name, steps, str(d.get("description") or ""), inputs, defaults, returns)
+
+
+@dataclass
+class ClientConfig:
+    """Who may use this server over HTTP, and for what."""
+
+    name: str
+    token: str
+    targets: list[str] | None = None  # None => all targets and any other URL
+    macros: list[str] | None = None  # None => all, within the limits above
+    read_only: bool = False
+
+    @staticmethod
+    def from_dict(name: str, d: dict[str, Any], cfg: "Config") -> "ClientConfig":
+        if not isinstance(d, dict) or not d.get("token_env"):
+            raise ConfigError(f"client {name!r} needs a token_env")
+        token = os.getenv(d["token_env"], "")
+        if len(token) < 16:
+            raise ConfigError(
+                f"client {name!r}: environment variable {d['token_env']!r} must hold "
+                "a token of at least 16 characters (try: openssl rand -hex 32)"
+            )
+        for kind, known in (("targets", cfg.targets), ("macros", cfg.macros)):
+            if unknown := set(d.get(kind) or []) - known.keys():
+                raise ConfigError(f"client {name!r}: unknown {kind} {', '.join(sorted(unknown))}")
+        return ClientConfig(
+            name=name,
+            token=token,
+            targets=None if d.get("targets") is None else list(d["targets"]),
+            macros=None if d.get("macros") is None else list(d["macros"]),
+            read_only=bool(d.get("read_only", False)),
+        )
+
+
+@dataclass
 class Config:
     defaults: Defaults = field(default_factory=Defaults)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     targets: dict[str, Target] = field(default_factory=dict)
+    macros: dict[str, Macro] = field(default_factory=dict)
+    clients: dict[str, ClientConfig] = field(default_factory=dict)
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> "Config":
@@ -163,11 +251,16 @@ class Config:
         targets = {
             name: Target.from_dict(name, body) for name, body in targets_raw.items()
         }
-        return Config(
+        cfg = Config(
             defaults=Defaults.from_dict(d.get("defaults", {})),
             security=SecurityConfig.from_dict(d.get("security", {})),
             targets=targets,
         )
+        for name, body in (d.get("macros") or {}).items():
+            cfg.macros[name] = Macro.from_dict(name, body, targets)
+        for name, body in (d.get("clients") or {}).items():
+            cfg.clients[name] = ClientConfig.from_dict(name, body, cfg)
+        return cfg
 
     def _apply_env_overrides(self) -> None:
         """A few env knobs so containers can tweak without editing the file."""

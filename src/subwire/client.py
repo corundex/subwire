@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import re
 import ssl
+import sys
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,7 @@ import httpx
 
 from .auth import AuthError, resolve_auth
 from .cache import Cache
-from .config import Config, Target
+from .config import ClientConfig, Config, Target
 from .metrics import Metrics
 from .security import PolicyError, SecurityPolicy, origin
 from .shape import ShapeError, dumps, fit, select as pick
@@ -89,6 +91,7 @@ class HttpClient:
         self._ssl_cache: dict[str, ssl.SSLContext] = {}
         self.cache = Cache()
         self.metrics = Metrics()
+        self._recent: dict[str, deque[float]] = defaultdict(deque)
 
     def _resolve_target(self, name: str | None) -> Target | None:
         if name is None:
@@ -187,38 +190,14 @@ class HttpClient:
         timeout: float | None = None,
         verify: bool | str | None = None,
         max_bytes: int | None = None,
+        caller: ClientConfig | None = None,
     ) -> dict[str, Any]:
         """Make a request and return the result, small enough for the model."""
-        method = method.upper()
-        tgt = self._resolve_target(target)
-        label = tgt.name if tgt else "none"
-        ttl = tgt.cache_ttl if tgt and tgt.cache_ttl is not None else self.cfg.defaults.cache_ttl
-        key = None
-        if ttl > 0 and method == "GET" and body is None and json_body is None:
-            key = dumps([target, url, params, headers, verify])
-
-        got: Fetched | None = self.cache.get(key) if key and not fresh else None
-        cached = got is not None
-        if got is None:
-            try:
-                got = await self._fetch(
-                    tgt, url, method, headers, params, json_body, body, timeout, verify
-                )
-            except BlockedError:
-                self.metrics.add("subwire_requests_total", target=label, result="blocked")
-                raise
-            except RequestError:
-                self.metrics.add("subwire_requests_total", target=label, result="error")
-                raise
-            self.metrics.add("subwire_requests_total", target=label, result=str(got.status))
-            self.metrics.add("subwire_request_seconds_total", got.elapsed_ms / 1000, target=label)
-            if key and 200 <= got.status < 300 and not got.cut:
-                self.cache.put(key, target, got, ttl)
-            if method not in {"GET", "HEAD", "OPTIONS"}:
-                self.cache.forget(target)
-        else:
-            self.metrics.add("subwire_cache_hits_total", target=label)
-
+        got, cached = await self.call(
+            url=url, method=method, headers=headers, params=params, json_body=json_body,
+            body=body, target=target, fresh=fresh, timeout=timeout, verify=verify,
+            caller=caller, as_client=caller.name if caller else None,
+        )
         result = self._shape(
             got,
             select=select,
@@ -226,8 +205,100 @@ class HttpClient:
             max_bytes=max_bytes if max_bytes is not None else self.cfg.defaults.max_response_bytes,
             cached=cached,
         )
-        self.metrics.sizes(label, 0 if cached else got.size, len(dumps(result).encode()))
+        self.metrics.sizes(target or "none", 0 if cached else got.size, len(dumps(result).encode()))
         return result
+
+    async def call(
+        self,
+        *,
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        json_body: Any | None = None,
+        body: str | None = None,
+        target: str | None = None,
+        fresh: bool = False,
+        timeout: float | None = None,
+        verify: bool | str | None = None,
+        caller: ClientConfig | None = None,  # whose limits apply
+        as_client: str | None = None,  # who is named in the log
+        macro: str | None = None,
+    ) -> tuple[Fetched, bool]:
+        """Limits, cache, request, metrics and audit log. Returns (response, cached)."""
+        method = method.upper()
+        label = target if target in self.cfg.targets else "none"
+        started = time.monotonic()
+
+        def record(result: str) -> None:
+            self.metrics.add("subwire_requests_total", target=label, client=as_client or "none", result=result)
+            self._audit(
+                client=as_client, macro=macro, target=target, method=method,
+                url=url.split("?")[0].split("@")[-1],  # no query, no user:password
+                result=result, ms=round((time.monotonic() - started) * 1000),
+            )
+
+        try:
+            if caller:
+                self._check_caller(caller, target, method)
+            tgt = self._resolve_target(target)
+            ttl = tgt.cache_ttl if tgt and tgt.cache_ttl is not None else self.cfg.defaults.cache_ttl
+            key = None
+            if ttl > 0 and method == "GET" and body is None and json_body is None:
+                key = dumps([target, url, params, headers, verify])
+                if not fresh and (hit := self.cache.get(key)):
+                    self.metrics.add("subwire_cache_hits_total", target=label)
+                    record("cached")
+                    return hit, True
+            if tgt and tgt.rate_limit is not None:
+                self._check_rate(tgt)
+            got = await self._fetch(tgt, url, method, headers, params, json_body, body, timeout, verify)
+        except BlockedError:
+            record("blocked")
+            raise
+        except RequestError:
+            record("error")
+            raise
+        finally:
+            # Also after an error: the change may have happened before the timeout.
+            if method not in {"GET", "HEAD", "OPTIONS"}:
+                self.cache.forget(target)
+
+        record(str(got.status))
+        self.metrics.add("subwire_request_seconds_total", got.elapsed_ms / 1000, target=label)
+        if key and 200 <= got.status < 300 and not got.cut:
+            self.cache.put(key, target, got, ttl)
+        return got, False
+
+    @staticmethod
+    def _check_caller(caller: ClientConfig, target: str | None, method: str) -> None:
+        if caller.targets is not None and target not in caller.targets:
+            allowed = ", ".join(caller.targets) or "none"
+            raise BlockedError(
+                f"blocked by security policy: client {caller.name!r} may only use these targets: {allowed}"
+            )
+        if caller.read_only and method not in {"GET", "HEAD", "OPTIONS"}:
+            raise BlockedError(f"blocked by security policy: client {caller.name!r} is read-only")
+
+    def _check_rate(self, tgt: Target) -> None:
+        recent, now = self._recent[tgt.name], time.monotonic()
+        while recent and recent[0] <= now - 60:
+            recent.popleft()
+        if len(recent) >= tgt.rate_limit:
+            wait = f"; try again in {int(recent[0] + 60 - now) + 1}s" if recent else ""
+            raise BlockedError(f"target {tgt.name!r} allows {tgt.rate_limit} requests per minute{wait}")
+        recent.append(now)
+
+    def _audit(self, **entry: Any) -> None:
+        where = self.cfg.defaults.audit_log
+        if not where:
+            return
+        line = dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **{k: v for k, v in entry.items() if v is not None}})
+        if where == "stderr":
+            print(f"subwire audit: {line}", file=sys.stderr, flush=True)
+        else:
+            with open(where, "a", encoding="utf-8") as log:
+                log.write(line + "\n")
 
     async def _fetch(
         self,
@@ -349,21 +420,25 @@ class HttpClient:
                 return b"".join(chunks)[:_MAX_DOWNLOAD_BYTES], True
         return b"".join(chunks), False
 
+    @staticmethod
+    def parse(got: Fetched) -> tuple[Any, bool]:
+        """(body, is it JSON)"""
+        ctype = got.headers.get("content-type", "")
+        if got.binary:
+            return f"<binary, {got.size} bytes, {ctype or 'unknown type'}>", False
+        if not got.cut and ("json" in ctype.lower() or got.text.lstrip()[:1] in ("{", "[")):
+            try:
+                return json.loads(got.text), True
+            except ValueError:
+                pass
+        return got.text, False
+
     def _shape(
         self, got: Fetched, *, select: str | None, verbose: bool, max_bytes: int, cached: bool
     ) -> dict[str, Any]:
         ctype = got.headers.get("content-type", "")
         note = None
-        body: Any = got.text
-        is_json = False
-        if got.binary:
-            body = f"<binary, {got.size} bytes, {ctype or 'unknown type'}>"
-        elif not got.cut and ("json" in ctype.lower() or got.text.lstrip()[:1] in ("{", "[")):
-            try:
-                body = json.loads(got.text)
-                is_json = True
-            except ValueError:
-                pass
+        body, is_json = self.parse(got)
 
         # A select that fails is reported next to the status, never as a failed
         # request: the call was made, and repeating a POST could do harm.
