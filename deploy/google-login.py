@@ -4,7 +4,7 @@
     python3 google-login.py ~/.config/google/client.json
 
 client.json: Google Cloud Console > Google Auth Platform > Clients > Desktop app.
-Access is read-only: Search Console, Analytics and AdSense. No packages needed.
+Access is read-only: Search Console, Analytics, AdSense and Chrome Web Store. No packages needed.
 To revoke it: https://myaccount.google.com/connections
 """
 
@@ -26,6 +26,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/webmasters.readonly",
     "https://www.googleapis.com/auth/analytics.readonly",
     "https://www.googleapis.com/auth/adsense.readonly",
+    "https://www.googleapis.com/auth/chromewebstore.readonly",
 ]
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
